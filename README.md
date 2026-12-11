@@ -1,5 +1,7 @@
 # Multi-Cloud Disaster Recovery Platform
 
+[![Validate](https://github.com/bukx/multicloud-disaster-recovery/actions/workflows/validate.yml/badge.svg?branch=main&event=push)](https://github.com/bukx/multicloud-disaster-recovery/actions/workflows/validate.yml?query=branch%3Amain+event%3Apush)
+
 The failover CLI switches a simple Route 53 A record. The AWS Terraform example
 defines a Route 53 failover record set, which uses its routing policy for DNS
 failover. The CLI checks the live record policy before promoting a database.
