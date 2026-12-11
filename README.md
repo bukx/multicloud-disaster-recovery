@@ -1,5 +1,11 @@
 # Multi-Cloud Disaster Recovery Platform
 
+The failover CLI switches a simple Route 53 A record. The AWS Terraform example
+defines a Route 53 failover record set, which uses its routing policy for DNS
+failover. The CLI checks the live record policy before promoting a database.
+Set `ROUTE53_ZONE_ID`, `ROUTE53_RECORD`, and the target cloud's health URL
+(`AWS_HEALTH_URL`, `AZURE_HEALTH_URL`, or `GCP_HEALTH_URL`) for your deployment.
+
 Multi-cloud resilience project spanning AWS, Azure, and GCP with automated failover workflows, Kubernetes deployments, infrastructure as code, and centralized monitoring. The repo combines Terraform, Pulumi, Ansible, and Python automation to model how a platform team could run cross-cloud recovery drills from a single codebase.
 
 ![Architecture Diagram](docs/architecture.png)

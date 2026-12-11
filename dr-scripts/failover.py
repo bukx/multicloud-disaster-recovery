@@ -11,6 +11,7 @@ import sys
 import time
 import argparse
 import logging
+import subprocess
 import requests
 import boto3
 from datetime import datetime, timezone
@@ -21,23 +22,23 @@ logger = logging.getLogger("dr-failover")
 CLOUDS = {
     "aws": {
         "region": "us-east-1",
-        "health": "https://app-aws.example.com/health",
+        "health": os.getenv("AWS_HEALTH_URL", "https://app-aws.example.com/health"),
         "alb_dns": os.getenv("AWS_ALB_DNS", "aws-alb.us-east-1.elb.amazonaws.com"),
         "alb_zone": os.getenv("AWS_ALB_ZONE", "Z35SXDOTRQ7X7K"),
     },
     "azure": {
         "region": "eastus",
-        "health": "https://app-azure.example.com/health",
+        "health": os.getenv("AZURE_HEALTH_URL", "https://app-azure.example.com/health"),
         "ip": os.getenv("AZURE_LB_IP", "20.120.45.67"),
     },
     "gcp": {
         "region": "us-central1",
-        "health": "https://app-gcp.example.com/health",
+        "health": os.getenv("GCP_HEALTH_URL", "https://app-gcp.example.com/health"),
         "ip": os.getenv("GCP_LB_IP", "34.120.78.90"),
     },
 }
 ZONE_ID = os.getenv("ROUTE53_ZONE_ID", "Z1234567890")
-RECORD = "app.example.com"
+RECORD = os.getenv("ROUTE53_RECORD", "app.example.com").rstrip(".").lower()
 DD_KEY = os.getenv("DATADOG_API_KEY", "")
 SLACK_HOOK = os.getenv("SLACK_WEBHOOK_URL", "")
 
@@ -45,7 +46,7 @@ SLACK_HOOK = os.getenv("SLACK_WEBHOOK_URL", "")
 def check_health(cloud: str) -> bool:
     try:
         r = requests.get(CLOUDS[cloud]["health"], timeout=10)
-        ok = r.status_code == 200 and r.json().get("status") == "healthy"
+        ok = healthy_target(r, cloud)
         logger.info(f"  {cloud} health: {'PASS' if ok else 'FAIL'}")
         return ok
     except Exception as e:
@@ -53,19 +54,35 @@ def check_health(cloud: str) -> bool:
         return False
 
 
+def healthy_target(response, cloud):
+    if response.status_code != 200:
+        return False
+    payload = response.json()
+    return isinstance(payload, dict) and payload.get("status") == "healthy" and payload.get("cloud") == cloud
+
+
 def promote_database(cloud: str):
     logger.info(f"Promoting database replica on {cloud}...")
     if cloud == "azure":
-        os.system(
-            "az postgres flexible-server replica stop-replication"
-            " --name ecommerce-db-azure --resource-group prod-rg"
+        subprocess.run(
+            ["az", "postgres", "flexible-server", "replica", "stop-replication",
+             "--name", "ecommerce-db-azure", "--resource-group", "prod-rg"],
+            check=True,
         )
     elif cloud == "gcp":
-        os.system("gcloud sql instances promote-replica ecommerce-db-gcp --quiet")
+        subprocess.run(["gcloud", "sql", "instances", "promote-replica", "ecommerce-db-gcp", "--quiet"], check=True)
 
 
-def update_dns(target: str):
-    r53 = boto3.client("route53")
+def check_dns_routing(r53):
+    records = r53.list_resource_record_sets(
+        HostedZoneId=ZONE_ID, StartRecordName=RECORD, StartRecordType="A", MaxItems="1"
+    )["ResourceRecordSets"]
+    for record in records:
+        if record["Name"].rstrip(".") == RECORD and record["Type"] == "A" and "SetIdentifier" in record:
+            raise RuntimeError(f"{RECORD} uses policy-based routing; a simple record UPSERT would fail")
+
+
+def update_dns(r53, target: str):
     cfg = CLOUDS[target]
     if target == "aws":
         record = {
@@ -99,13 +116,14 @@ def verify(target: str, retries=12, interval=10) -> bool:
     url = f"https://{RECORD}/health"
     for i in range(1, retries + 1):
         try:
-            if requests.get(url, timeout=10).status_code == 200:
+            if healthy_target(requests.get(url, timeout=10), target):
                 logger.info(f"  Verified on attempt {i}")
                 return True
         except Exception:
             pass
         logger.info(f"  Attempt {i}/{retries}, waiting {interval}s...")
-        time.sleep(interval)
+        if i < retries:
+            time.sleep(interval)
     return False
 
 
@@ -147,18 +165,30 @@ def main():
     logger.info("[1/5] Checking health...")
     if not check_health(args.target):
         logger.error("Target unhealthy. Aborting.")
-        notify(args.target, args.reason, False)
+        if not args.dry_run:
+            notify(args.target, args.reason, False)
         sys.exit(1)
 
     if args.dry_run:
         logger.info("[DRY RUN] Checks passed. No changes.")
         return
 
+    r53 = boto3.client("route53")
+    try:
+        check_dns_routing(r53)
+    except RuntimeError as exc:
+        logger.error("DNS preflight failed: %s", exc)
+        sys.exit(1)
+
     if not args.skip_db:
         logger.info("[2/5] Promoting database...")
-        promote_database(args.target)
+        try:
+            promote_database(args.target)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            logger.error("Database promotion failed: %s", exc)
+            sys.exit(1)
     logger.info("[3/5] Updating DNS...")
-    update_dns(args.target)
+    update_dns(r53, args.target)
     logger.info("[4/5] Verifying...")
     ok = verify(args.target)
     logger.info("[5/5] Notifying...")
